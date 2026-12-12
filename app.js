@@ -33,6 +33,9 @@
   let ayahs = [];         // آيات السورة الحالية
   let currentSurah = null;
   let playingIndex = -1;  // رقم الآية قيد التشغيل داخل ayahs
+  // Request identities are independent of the verse index, which repeats in every surah.
+  let surahRequest = 0;
+  let playbackRequest = 0;
   const audioCache = new Map(); // surah:ayah:reciter -> url
 
   function toArabicDigits(n) {
@@ -84,7 +87,6 @@
       opt.textContent = toArabicDigits(s.number) + '. ' + s.name;
       surahSelect.appendChild(opt);
     });
-    surahSelect.disabled = false;
   }
 
   async function loadReciters() {
@@ -99,7 +101,6 @@
       reciterSelect.appendChild(opt);
     });
     reciterSelect.value = DEFAULT_RECITER;
-    reciterSelect.disabled = false;
   }
 
   /* ----- تحميل سورة ----- */
@@ -165,14 +166,20 @@
   }
 
   async function loadSurah(num) {
+    const request = ++surahRequest;
     stopPlayback();
-    currentSurah = surahs.find((s) => s.number === Number(num));
+    playerBar.hidden = true;
+    ayahs = [];
+    currentSurah = surahs.find((s) => s.number === Number(num)) || surahs[0];
+    const selected = currentSurah.number;
+    surahSelect.value = String(selected);
     surahHeader.hidden = true;
+    playSurahBtn.disabled = true;
     setStatus('جارٍ تحميل ' + currentSurah.name + '…');
     renderSkeletons();
-    playSurahBtn.disabled = true;
     try {
-      const data = await apiGet('/surah/' + num + '/quran-uthmani');
+      const data = await apiGet('/surah/' + selected + '/quran-uthmani');
+      if (request !== surahRequest) return;
       ayahs = data.ayahs;
       surahName.textContent = data.name;
       const rev = data.revelationType === 'Meccan' ? 'مكية' : 'مدنية';
@@ -183,6 +190,7 @@
       renderVerses();
       playSurahBtn.disabled = false;
     } catch (err) {
+      if (request !== surahRequest) return;
       setStatus('تعذر تحميل السورة. تحقق من الاتصال ثم أعد المحاولة.', true);
       versesList.innerHTML = '';
     }
@@ -215,6 +223,8 @@
 
   async function playVerse(idx) {
     if (!ayahs.length || idx < 0 || idx >= ayahs.length) return;
+    stopPlayback();
+    const request = playbackRequest;
     playingIndex = idx;
     const a = ayahs[idx];
     const reciterName = reciterSelect.options[reciterSelect.selectedIndex].textContent;
@@ -225,30 +235,40 @@
     markPlayingCard(idx);
     try {
       const url = await resolveAudioUrl(idx);
-      if (playingIndex !== idx) return; // تغيرت الآية أثناء الجلب
+      if (request !== playbackRequest) return;
       audio.src = url;
       await audio.play();
-      playPauseBtn.textContent = '⏸';
+      if (request === playbackRequest) playPauseBtn.textContent = '⏸';
     } catch (err) {
+      if (request !== playbackRequest) return;
       playPauseBtn.textContent = '▶';
       npSub.textContent = 'تعذر تشغيل الصوت. أعد المحاولة.';
     }
   }
 
   function pausePlayback() {
+    ++playbackRequest;
     audio.pause();
     playPauseBtn.textContent = '▶';
   }
 
   function stopPlayback() {
+    ++playbackRequest;
     audio.pause();
-    audio.removeAttribute('src');
+    if (audio.hasAttribute('src')) {
+      audio.removeAttribute('src');
+      audio.load();
+    }
+    seek.value = 0;
+    tCur.textContent = '0:00';
+    tDur.textContent = '0:00';
     playingIndex = -1;
     markPlayingCard(-1);
   }
 
   audio.addEventListener('ended', () => {
-    if (continuousToggle.checked && playingIndex >= 0 && playingIndex + 1 < ayahs.length) {
+    if (!audio.ended || playingIndex < 0) return;
+    if (continuousToggle.checked && playingIndex + 1 < ayahs.length) {
       playVerse(playingIndex + 1);
     } else {
       playPauseBtn.textContent = '▶';
@@ -274,16 +294,25 @@
     return m + ':' + String(sec).padStart(2, '0');
   }
 
-  playPauseBtn.addEventListener('click', () => {
-    if (audio.paused) {
-      if (audio.src) {
-        audio.play();
-        playPauseBtn.textContent = '⏸';
-      } else if (playingIndex >= 0) {
-        playVerse(playingIndex);
-      }
-    } else {
+  playPauseBtn.addEventListener('click', async () => {
+    if (!audio.paused) {
       pausePlayback();
+    } else if (audio.hasAttribute('src')) {
+      const request = ++playbackRequest;
+      try {
+        await audio.play();
+        if (request === playbackRequest) {
+          playPauseBtn.textContent = '⏸';
+          npSub.textContent = 'القارئ: ' + reciterSelect.options[reciterSelect.selectedIndex].textContent;
+        }
+      } catch (err) {
+        if (request === playbackRequest) {
+          playPauseBtn.textContent = '▶';
+          npSub.textContent = 'تعذر تشغيل الصوت. أعد المحاولة.';
+        }
+      }
+    } else if (playingIndex >= 0) {
+      playVerse(playingIndex);
     }
   });
 
@@ -311,7 +340,8 @@
       await Promise.all([loadSurahs(), loadReciters()]);
       const params = new URLSearchParams(location.search);
       const requested = Number(params.get('surah')) || 1;
-      surahSelect.value = String(requested);
+      surahSelect.disabled = false;
+      reciterSelect.disabled = false;
       await loadSurah(requested);
     } catch (err) {
       setStatus('تعذر الاتصال بخدمة القرآن. تحقق من الإنترنت ثم حدّث الصفحة.', true);
